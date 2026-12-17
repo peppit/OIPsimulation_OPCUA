@@ -34,6 +34,7 @@ The following environment variables are supported:
 | --- | --- | --- |
 | `STATION_IDS` | `Station_01,Station_02` | Comma-separated OPC UA station objects to create. |
 | `OPCUA_SESSION_TIMEOUT_MS` | `86400000` | Minimum and maximum OPC UA session timeout, in milliseconds. |
+| `RUN_ID` | Generated UUID | Shared experiment identifier written to the clock, fault, simulation-interval, and fallback OIP timing logs. |
 
 The MQTT host and OPC UA port are currently fixed in `server.py`.
 
@@ -68,6 +69,11 @@ Station_XX
 ```
 
 All variables are writable so the external simulation can update sensor and robot feedback. In the intended handshake, the gateway drives `Command`, `Execute`, and `GripperState`; the robot simulation drives `Done` and `FaultActive`; and the conveyor simulation drives `LaserSensor`.
+
+When any robot's `FaultActive` value changes from `false` to `true`, the server
+appends the detection time and resource identifiers to the shared
+`fault_timestamps.csv` file. Returning the value to `false` is not logged.
+The CSV columns are `run_id,timestamp_unix_us,timestamp_utc,station_id,robot_id`.
 
 Robot operations are rejected until that robot reports `Done=true` while `Execute=false`.
 

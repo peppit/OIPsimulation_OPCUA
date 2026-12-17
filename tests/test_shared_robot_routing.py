@@ -1,5 +1,8 @@
 import asyncio
+import csv
 import json
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -65,6 +68,12 @@ def operation_payload(request_id="request-123", station_id="Station_01", robot_i
 
 
 class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
+    def test_experiment_run_id_can_come_from_environment(self):
+        with patch.dict(os.environ, {"RUN_ID": "resource-substitution-01"}):
+            timing = ExperimentTiming()
+
+        self.assertEqual(timing.run_id, "resource-substitution-01")
+
     def make_controller(self, station_id, robot_id, mqtt=None):
         mqtt = mqtt or FakeMqtt()
         with patch.object(ProductionLineController, "_ensure_log_file_header"):
@@ -170,6 +179,33 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
             await station_01.publish_box_detected(True)
 
         self.assertEqual(station_01.pending_t0_unix_us, 9_876_543_210)
+
+    async def test_fault_rising_edge_is_appended_to_shared_csv(self):
+        station_01 = self.make_controller("Station_01", "Robot_01")
+        station_01.publish_telemetry = AsyncMock()
+        station_01.last_fault_active = False
+
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            station_01.FAULT_LOG_CSV_PATH = os.path.join(
+                temp_dir,
+                "fault_timestamps.csv",
+            )
+            with patch("server.time.time_ns", return_value=9_876_543_210_123):
+                await station_01.publish_fault_active(True)
+                await station_01.publish_fault_active(True)
+
+            with open(
+                station_01.FAULT_LOG_CSV_PATH,
+                newline="",
+                encoding="utf-8",
+            ) as csv_file:
+                rows = list(csv.DictReader(csv_file))
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["run_id"], station_01.experiment_timing.run_id)
+        self.assertEqual(rows[0]["timestamp_unix_us"], "9876543210")
+        self.assertEqual(rows[0]["station_id"], "Station_01")
+        self.assertEqual(rows[0]["robot_id"], "Robot_01")
 
     async def test_robot02_executes_station01_request(self):
         station_01 = self.make_controller("Station_01", "Robot_01")

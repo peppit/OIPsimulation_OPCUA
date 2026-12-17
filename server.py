@@ -3,7 +3,9 @@ import csv
 from datetime import datetime, timezone
 import logging
 import json
+import math
 import os
+import statistics
 import sys
 import time
 import uuid
@@ -12,31 +14,228 @@ from asyncua import Server, ua
 from asyncua.common.callback import CallbackType
 from aiomqtt import Client as MqttClient, MqttError, Will
 
-logging.basicConfig(level=logging.INFO)
+# logging.basicConfig(level=logging.INFO)
 logging.getLogger("asyncua.server.address_space").setLevel(logging.WARNING)
 logging.getLogger("asyncua.server.standard_address_space").setLevel(logging.WARNING)
-logging.getLogger("asyncua.server.uaprocessor").setLevel(logging.WARNING)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s.%(msecs)03d %(levelname)s:%(name)s:%(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logging.getLogger("asyncua.server.uaprocessor").setLevel(logging.DEBUG)
 
 OperationHandler = Callable[[Dict[str, Any], Dict[str, Any]], Awaitable[None]]
 
-class ExperimentTiming:
-    RUN_EVENTS_FILE = os.path.join(
+
+class ClockProbeClient:
+    """Measure the Python-agent clock relative to this Windows process."""
+
+    RAW_FILE = os.path.join(os.path.dirname(__file__), "clock_probe_raw.csv")
+    SUMMARY_FILE = os.path.join(
         os.path.dirname(__file__),
-        "simulation_run_events.csv",
+        "clock_probe_summary.csv",
     )
+
+    def __init__(self) -> None:
+        self.host = os.getenv("CLOCK_PROBE_HOST", "127.0.0.1")
+        self.port = int(os.getenv("CLOCK_PROBE_PORT", "8765"))
+        self.samples = int(os.getenv("CLOCK_PROBE_SAMPLES", "100"))
+        self.warmup_samples = int(os.getenv("CLOCK_PROBE_WARMUP_SAMPLES", "10"))
+        self.interval_seconds = float(
+            os.getenv("CLOCK_PROBE_INTERVAL_SECONDS", "0.01")
+        )
+        self.timeout_seconds = float(os.getenv("CLOCK_PROBE_TIMEOUT_SECONDS", "5"))
+        self.connect_timeout_seconds = float(
+            os.getenv("CLOCK_PROBE_CONNECT_TIMEOUT_SECONDS", "30")
+        )
+
+        if self.samples <= 0 or self.warmup_samples < 0:
+            raise ValueError("Clock-probe sample counts are invalid")
+
+    @staticmethod
+    def _utc_iso(timestamp_unix_ns: int) -> str:
+        return (
+            datetime.fromtimestamp(
+                timestamp_unix_ns / 1_000_000_000,
+                tz=timezone.utc,
+            )
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+
+    async def _exchange(self, reader, writer, probe_id: str) -> Dict[str, Any]:
+        request = (
+            json.dumps(
+                {"type": "clock_probe", "probe_id": probe_id},
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        windows_sent_unix_ns = time.time_ns()
+        writer.write(request)
+        await writer.drain()
+        response_line = await asyncio.wait_for(
+            reader.readline(),
+            timeout=self.timeout_seconds,
+        )
+        windows_received_unix_ns = time.time_ns()
+        if not response_line:
+            raise ConnectionError("Python-agent closed the clock-probe connection")
+
+        response = json.loads(response_line)
+        if (
+            response.get("type") != "clock_probe_reply"
+            or response.get("probe_id") != probe_id
+        ):
+            raise ValueError(f"Unexpected clock-probe response: {response!r}")
+
+        agent_received_unix_ns = int(response["agent_received_unix_ns"])
+        agent_sent_unix_ns = int(response["agent_sent_unix_ns"])
+        offset_ns = (
+            (agent_received_unix_ns - windows_sent_unix_ns)
+            + (agent_sent_unix_ns - windows_received_unix_ns)
+        ) / 2.0
+        delay_ns = (
+            (windows_received_unix_ns - windows_sent_unix_ns)
+            - (agent_sent_unix_ns - agent_received_unix_ns)
+        )
+
+        return {
+            "measured_utc": self._utc_iso(windows_received_unix_ns),
+            "windows_sent_unix_ns": windows_sent_unix_ns,
+            "agent_received_unix_ns": agent_received_unix_ns,
+            "agent_sent_unix_ns": agent_sent_unix_ns,
+            "windows_received_unix_ns": windows_received_unix_ns,
+            "offset_ms": offset_ns / 1000000,
+            "delay_ms": delay_ns / 1000000,
+        }
+
+    async def _connect(self):
+        deadline = asyncio.get_running_loop().time() + self.connect_timeout_seconds
+        while True:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.open_connection(self.host, self.port),
+                    timeout=self.timeout_seconds,
+                )
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise ConnectionError(
+                        "Clock-probe endpoint did not become available at "
+                        f"{self.host}:{self.port} within "
+                        f"{self.connect_timeout_seconds:.1f} seconds"
+                    )
+                await asyncio.sleep(0.5)
+
+    @staticmethod
+    def _append_csv(path: str, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
+        with open(path, "a", newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            if csv_file.tell() == 0:
+                writer.writeheader()
+            writer.writerows(rows)
+            csv_file.flush()
+            os.fsync(csv_file.fileno())
+
+    async def measure_phase(self, run_id: str, phase: str) -> Dict[str, Any]:
+        logging.info(
+            "CLOCK PROBE %s: connecting to %s:%d (%d warm-up, %d measured)",
+            phase,
+            self.host,
+            self.port,
+            self.warmup_samples,
+            self.samples,
+        )
+        reader, writer = await self._connect()
+        try:
+            for index in range(self.warmup_samples):
+                await self._exchange(reader, writer, f"{phase}-warmup-{index + 1}")
+
+            measurements = []
+            for index in range(self.samples):
+                measurement = await self._exchange(
+                    reader,
+                    writer,
+                    f"{phase}-{index + 1}",
+                )
+                measurement.update({
+                    "run_id": run_id,
+                    "phase": phase,
+                    "probe_index": index + 1,
+                })
+                measurements.append(measurement)
+                if self.interval_seconds > 0:
+                    await asyncio.sleep(self.interval_seconds)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        raw_fields = [
+            "run_id",
+            "phase",
+            "probe_index",
+            "measured_utc",
+            "windows_sent_unix_ns",
+            "agent_received_unix_ns",
+            "agent_sent_unix_ns",
+            "windows_received_unix_ns",
+            "offset_ms",
+            "delay_ms",
+        ]
+        self._append_csv(self.RAW_FILE, raw_fields, measurements)
+
+        by_delay = sorted(measurements, key=lambda item: item["delay_ms"])
+        selected = by_delay[0]
+        low_delay_count = max(1, math.ceil(len(by_delay) * 0.1))
+        low_delay_offsets = [
+            item["offset_ms"] for item in by_delay[:low_delay_count]
+        ]
+        summary = {
+            "run_id": run_id,
+            "phase": phase,
+            "measured_utc": selected["measured_utc"],
+            "samples": self.samples,
+            "warmup_samples": self.warmup_samples,
+            "selected_offset_ms": selected["offset_ms"],
+            "min_delay_ms": selected["delay_ms"],
+            "approx_uncertainty_ms": selected["delay_ms"] / 2.0,
+            "lowest_10pct_offset_median_ms": statistics.median(low_delay_offsets),
+            "lowest_10pct_offset_min_ms": min(low_delay_offsets),
+            "lowest_10pct_offset_max_ms": max(low_delay_offsets),
+            "host": self.host,
+            "port": self.port,
+        }
+        self._append_csv(self.SUMMARY_FILE, list(summary), [summary])
+        logging.info(
+            "CLOCK PROBE %s complete: offset=%.6f ms, delay=%.6f ms, "
+            "half-delay bound=%.6f ms",
+            phase,
+            summary["selected_offset_ms"],
+            summary["min_delay_ms"],
+            summary["approx_uncertainty_ms"],
+        )
+        return summary
+
+
+class ExperimentTiming:
     RUN_INTERVALS_FILE = os.path.join(
         os.path.dirname(__file__),
         "simulation_run_intervals.csv",
     )
 
-    def __init__(self, target_pickups: int = 240):
-        self.run_id = str(uuid.uuid4())
+    def __init__(self, target_pickups: int = 3):
+        # Use the same caller-supplied identifier as Docker Compose when one
+        # is available, so probe, OIP, orchestrator, and resource logs join
+        # directly. Preserve UUID fallback for ad-hoc runs.
+        self.run_id = os.getenv("RUN_ID") or str(uuid.uuid4())
         self.target_pickups = target_pickups
         self.first_detection_unix_us = None
         self.completed_pickups = 0
         self.last_completed_pickup_unix_us = None
         self.run_closed = False
         self.lock = asyncio.Lock()
+        self.completed_event = asyncio.Event()
 
     @staticmethod
     def _utc_iso(timestamp_unix_us: int) -> str:
@@ -49,38 +248,6 @@ class ExperimentTiming:
             .replace("+00:00", "Z")
         )
 
-    def _append_run_event(self, event: str, timestamp_unix_us: int) -> None:
-        """Append and flush a durable boundary for CPU/memory filtering."""
-        try:
-            with open(
-                self.RUN_EVENTS_FILE,
-                "a",
-                newline="",
-                encoding="utf-8",
-            ) as csv_file:
-                writer = csv.writer(csv_file)
-                if csv_file.tell() == 0:
-                    writer.writerow([
-                        "run_id",
-                        "event",
-                        "timestamp_unix_us",
-                        "timestamp_utc",
-                        "completed_pickups",
-                        "target_pickups",
-                    ])
-                writer.writerow([
-                    self.run_id,
-                    event,
-                    timestamp_unix_us,
-                    self._utc_iso(timestamp_unix_us),
-                    self.completed_pickups,
-                    self.target_pickups,
-                ])
-                csv_file.flush()
-                os.fsync(csv_file.fileno())
-        except OSError:
-            # Measurement logging must not stop the simulation itself.
-            logging.exception("Could not append simulation run event")
 
     def _append_run_interval(
         self,
@@ -134,7 +301,6 @@ class ExperimentTiming:
         async with self.lock:
             if self.first_detection_unix_us is None:
                 self.first_detection_unix_us = timestamp_unix_us
-                self._append_run_event("simulation_started", timestamp_unix_us)
                 logging.info(
                     "EXPERIMENT START run_id=%s first_detection_unix_us=%d",
                     self.run_id,
@@ -145,10 +311,6 @@ class ExperimentTiming:
         async with self.lock:
             self.completed_pickups += 1
             self.last_completed_pickup_unix_us = time.time_ns() // 1_000
-            self._append_run_event(
-                "pickup_completed",
-                self.last_completed_pickup_unix_us,
-            )
 
             logging.info(
                 "Completed pickup %d/%d",
@@ -159,10 +321,6 @@ class ExperimentTiming:
             # Use == so the end timestamp is written only once.
             if self.completed_pickups == self.target_pickups:
                 self.run_closed = True
-                self._append_run_event(
-                    "simulation_completed",
-                    self.last_completed_pickup_unix_us,
-                )
                 self._append_run_interval("completed")
 
                 elapsed_us = (
@@ -176,6 +334,7 @@ class ExperimentTiming:
                     self.last_completed_pickup_unix_us,
                     elapsed_us / 1_000_000,
                 )
+                self.completed_event.set()
 
     async def record_interrupted(self) -> None:
         """Close a started run when the server exits before the target."""
@@ -185,10 +344,6 @@ class ExperimentTiming:
 
             interrupted_unix_us = time.time_ns() // 1_000
             self.run_closed = True
-            self._append_run_event(
-                "simulation_interrupted",
-                interrupted_unix_us,
-            )
             interval_status = (
                 "interrupted"
                 if self.last_completed_pickup_unix_us is not None
@@ -276,6 +431,17 @@ class StationOperationDispatcher:
             {"action": "sleep", "seconds": 1.5},
             {"action": "execute_command", "cmd": 3},
         ]
+        station_02_sequence = [
+            {"action": "execute_command", "cmd": 5},
+            {"action": "set_gripper", "value": True},
+            {"action": "sleep", "seconds": 1.0},
+            {"action": "execute_command", "cmd": 6},
+            {"action": "execute_command", "cmd": 3},
+            {"action": "execute_command", "cmd": 4},
+            {"action": "set_gripper", "value": False},
+            {"action": "sleep", "seconds": 1.5},
+            {"action": "execute_command", "cmd": 3},
+        ]
 
         # Every station has the same robot program. Build the route from this
         # controller's conveyor instead of maintaining a table per robot ID.
@@ -285,15 +451,31 @@ class StationOperationDispatcher:
             "urn:agent-aas:entity:oip-factory01:"
             f"pallet{station_number}"
         )
-        local_move_box_routes = {
-            (
-                self.conveyor_asset_id,
-                local_pallet_entity_id,
-            ): station_01_sequence,
+        routes_by_robot = {
+            "robot_01": {
+                (
+                    "station_01",
+                    "urn:agent-aas:asset-instance:conveyor01",
+                    "urn:agent-aas:entity:oip-factory01:pallet01",
+                ): station_01_sequence,
+            },
+            "robot_02": {
+                (
+                    "station_01",
+                    "urn:agent-aas:asset-instance:conveyor01",
+                    "urn:agent-aas:entity:oip-factory01:pallet01",
+                ): station_01_sequence,
+
+                (
+                    "station_02",
+                    "urn:agent-aas:asset-instance:conveyor02",
+                    "urn:agent-aas:entity:oip-factory01:pallet01",
+                ): station_02_sequence,
+            },
         }
 
         return {
-            "moveBox": local_move_box_routes,
+            "moveBox": routes_by_robot.get(self.robot_id.lower(), {}),
             "moveToHome": [
                 {"action": "execute_command", "cmd": 0},
             ],
@@ -476,7 +658,7 @@ class StationOperationDispatcher:
         if not isinstance(move_box_routes, dict):
             raise ValueError("moveBox route configuration is invalid")
 
-        route_key = (source_position, target_position)
+        route_key = (destination.station_id.strip().lower(), source_position, target_position)
         sequence = move_box_routes.get(route_key)
 
         if sequence is None:
@@ -666,6 +848,12 @@ class ProductionLineController(StationOperationDispatcher):
     Blueprint class to manage the independent state machine and 
     OPC UA data nodes for an individual production station.
     """
+    FAULT_LOG_CSV_PATH = os.path.join(
+        os.path.dirname(__file__),
+        "fault_timestamps.csv",
+    )
+    fault_log_lock = asyncio.Lock()
+
     def __init__(
         self,
         station_id,
@@ -920,17 +1108,22 @@ class ProductionLineController(StationOperationDispatcher):
             self.last_running_state = running
 
     async def publish_box_detected(self, box_detected):
-        if box_detected != self.last_box_state:
-            self.box_event_sequence += 1
-            published_unix_us = await self.publish_telemetry(
-                asset_id=self.conveyor_asset_id,
-                semantic_id="urn:agent-aas:semantics:WorkpiecePresent:1",
-                value=box_detected,
-            )
-            if box_detected:
-                self.pending_t0_unix_us = published_unix_us
-                await self.experiment_timing.record_first_detection(published_unix_us)
-            self.last_box_state = box_detected
+
+        if box_detected == self.last_box_state:
+            return
+        if box_detected and self.pending_t0_unix_us is not None:
+            raise RuntimeError(f"[{self.station_id}] Overlapping box detection")
+
+        self.box_event_sequence += 1
+        published_unix_us = await self.publish_telemetry(
+            asset_id=self.conveyor_asset_id,
+            semantic_id="urn:agent-aas:semantics:WorkpiecePresent:1",
+            value=box_detected,
+        )
+        if box_detected:
+            self.pending_t0_unix_us = published_unix_us
+            await self.experiment_timing.record_first_detection(published_unix_us)
+        self.last_box_state = box_detected
 
     async def publish_conveyor_speed(self, speed):
         if speed != self.last_speed_state:
@@ -950,16 +1143,96 @@ class ProductionLineController(StationOperationDispatcher):
             )
             self.last_executing_state = moving
 
+    async def _log_fault_timestamp(self, timestamp_unix_us: int) -> None:
+        """Append one detected fault to the CSV shared by all stations."""
+        expected_header = [
+            "run_id",
+            "timestamp_unix_us",
+            "timestamp_utc",
+            "station_id",
+            "robot_id",
+        ]
+        legacy_header = expected_header[1:]
+        timestamp_utc = (
+            datetime.fromtimestamp(
+                timestamp_unix_us / 1_000_000,
+                tz=timezone.utc,
+            )
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+
+        async with self.fault_log_lock:
+            if (
+                os.path.exists(self.FAULT_LOG_CSV_PATH)
+                and os.path.getsize(self.FAULT_LOG_CSV_PATH) > 0
+            ):
+                with open(
+                    self.FAULT_LOG_CSV_PATH,
+                    "r",
+                    newline="",
+                    encoding="utf-8",
+                ) as csv_file:
+                    existing_rows = list(csv.reader(csv_file))
+
+                current_header = existing_rows[0] if existing_rows else []
+                if current_header == legacy_header:
+                    with open(
+                        self.FAULT_LOG_CSV_PATH,
+                        "w",
+                        newline="",
+                        encoding="utf-8",
+                    ) as csv_file:
+                        writer = csv.writer(csv_file)
+                        writer.writerow(expected_header)
+                        writer.writerows(
+                            [[""] + row for row in existing_rows[1:]]
+                        )
+                elif current_header != expected_header:
+                    raise RuntimeError(
+                        "Unexpected fault CSV header in "
+                        f"{self.FAULT_LOG_CSV_PATH}: {current_header}"
+                    )
+
+            with open(
+                self.FAULT_LOG_CSV_PATH,
+                "a",
+                newline="",
+                encoding="utf-8",
+            ) as csv_file:
+                writer = csv.writer(csv_file)
+                if csv_file.tell() == 0:
+                    writer.writerow(expected_header)
+                writer.writerow([
+                    self.experiment_timing.run_id,
+                    timestamp_unix_us,
+                    timestamp_utc,
+                    self.station_id,
+                    self.robot_id,
+                ])
+                csv_file.flush()
+                os.fsync(csv_file.fileno())
+
     async def publish_fault_active(self, fault_active: bool) -> None:
         if fault_active == self.last_fault_active:
             return
 
-        timestamp_ns = time.time_ns()
+        timestamp_unix_us = time.time_ns() // 1000
         await self.publish_telemetry(
             asset_id=self.robot_asset_id,
             semantic_id="urn:agent-aas:semantics:FaultActive:1",
             value=fault_active,
         )
+
+        if fault_active:
+            await self._log_fault_timestamp(timestamp_unix_us)
+            logging.warning(
+                "[%s] Resource fault detected for %s at %d us; logged to %s",
+                self.station_id,
+                self.robot_id,
+                timestamp_unix_us,
+                self.FAULT_LOG_CSV_PATH,
+            )
 
         self.last_fault_active = fault_active
 
@@ -1060,6 +1333,9 @@ class ProductionLineController(StationOperationDispatcher):
             if self.box_is_present:
                 logging.info("[%s] Cannot restart conveyor: box still present.", self.station_id)
                 return False
+            if self.pending_box_pick:
+                logging.info("[%s] cannto restart: pickup request pending", self.station_id)
+                return False
             if not self.target_running:
                 return False
             await self.conveyor_running.write_value(True)
@@ -1127,7 +1403,7 @@ class ProductionLineController(StationOperationDispatcher):
 
                     # This does not depend on robot_lock. A new box may therefore
                     # be detected while the previous robot operation is running.
-                    if not self.detection_armed:
+                    if not self.detection_armed and not self.pending_box_pick and self.pending_t0_unix_us is None:
                         self.detection_armed = True
                         logging.info(
                             "[%s] Box detection re-armed.",
@@ -1323,6 +1599,22 @@ async def mqtt_operation_listener(
     else:
         await process_messages(messages_source)
 
+
+async def measure_clock_after_completion(
+    clock_probe: ClockProbeClient,
+    experiment_timing: ExperimentTiming,
+) -> None:
+    """Run the after probes only once the measured simulation interval is closed."""
+    await experiment_timing.completed_event.wait()
+    # Let the final operation unwind before probing. This wait is outside the
+    # recorded experiment interval, whose endpoint was already persisted.
+    await asyncio.sleep(0.25)
+    try:
+        await clock_probe.measure_phase(experiment_timing.run_id, "after")
+    except Exception:
+        logging.exception("After-run clock probe failed")
+
+
 async def main():
     server = Server()
     # Keep OIP client sessions alive across long simulation runs.
@@ -1347,8 +1639,7 @@ async def main():
 
     station_ids = [
         station_id.strip()
-        for station_id in os.getenv("STATION_IDS", "Station_01,Station_02,Station_03,Station_04,Station_05," \
-        "Station_06,Station_07,Station_08,Station_09").split(",")
+        for station_id in os.getenv("STATION_IDS", "Station_01,Station_02").split(",")
         if station_id.strip()
     ]
     controllers_by_station = {}
@@ -1381,7 +1672,7 @@ async def main():
                 retain=True,
             )
 
-            experiment_timing = ExperimentTiming(target_pickups=240)
+            experiment_timing = ExperimentTiming(target_pickups=3)
             for s_id in station_ids:
                 robot_id = s_id.replace("Station_", "Robot_", 1)
                 controller = ProductionLineController(
@@ -1400,6 +1691,11 @@ async def main():
                 controllers_by_robot[robot_id] = controller
                 controllers_by_asset[controller.conveyor_asset_id] = controller
 
+            # No sensor/cyclical task has started yet, so T0 cannot occur until
+            # this before-run probe phase has completed successfully.
+            clock_probe = ClockProbeClient()
+            await clock_probe.measure_phase(experiment_timing.run_id, "before")
+
             print(f"\n[INFO] Unified OPC UA + MQTT Gateway Environment Online!")
             mqtt_listener_ready = asyncio.Event()
             tasks = [
@@ -1409,7 +1705,8 @@ async def main():
                     listener_ready=mqtt_listener_ready,
                     controllers_by_robot=controllers_by_robot,
                     controllers_by_asset=controllers_by_asset,
-                )
+                ),
+                measure_clock_after_completion(clock_probe, experiment_timing),
             ]
 
             for controller in controllers_by_station.values():
