@@ -14,7 +14,6 @@ from asyncua import Server, ua
 from asyncua.common.callback import CallbackType
 from aiomqtt import Client as MqttClient, MqttError, Will
 
-# logging.basicConfig(level=logging.INFO)
 logging.getLogger("asyncua.server.address_space").setLevel(logging.WARNING)
 logging.getLogger("asyncua.server.standard_address_space").setLevel(logging.WARNING)
 logging.basicConfig(
@@ -165,7 +164,7 @@ class ClockProbeClient:
                     "probe_index": index + 1,
                 })
                 measurements.append(measurement)
-                if self.interval_seconds > 0:
+                if self.interval_seconds > 0 and index < (self.samples - 1):
                     await asyncio.sleep(self.interval_seconds)
         finally:
             writer.close()
@@ -236,17 +235,6 @@ class ExperimentTiming:
         self.run_closed = False
         self.lock = asyncio.Lock()
         self.completed_event = asyncio.Event()
-
-    @staticmethod
-    def _utc_iso(timestamp_unix_us: int) -> str:
-        return (
-            datetime.fromtimestamp(
-                timestamp_unix_us / 1_000_000,
-                tz=timezone.utc,
-            )
-            .isoformat(timespec="milliseconds")
-            .replace("+00:00", "Z")
-        )
 
 
     def _append_run_interval(
@@ -399,7 +387,6 @@ class StationOperationDispatcher:
     - target_running, target_speed
     - publish_conveyor_running(), publish_conveyor_speed(), publish_robot_moving()
     - _coerce_bool(), _coerce_float()
-    - operation_lock
     """
 
     ROBOT_READY_TIMEOUT_SECONDS = 5.0
@@ -443,14 +430,6 @@ class StationOperationDispatcher:
             {"action": "execute_command", "cmd": 3},
         ]
 
-        # Every station has the same robot program. Build the route from this
-        # controller's conveyor instead of maintaining a table per robot ID.
-        # Consequently Robot_01, Robot_02, ... Robot_N all use this sequence.
-        station_number = self.station_id.lower().replace("_", "").removeprefix("station")
-        local_pallet_entity_id = (
-            "urn:agent-aas:entity:oip-factory01:"
-            f"pallet{station_number}"
-        )
         routes_by_robot = {
             "robot_01": {
                 (
@@ -731,7 +710,7 @@ class StationOperationDispatcher:
         executor = envelope.get("_executor") or self
         value = params.get("value", params.get("move"))
         move = self._coerce_bool(value)
-        if move is None:
+        if move is None or move is False:
             raise ValueError(f"Invalid moveToHome payload: {params}")
         
         sequence = executor.robot_sequences.get("moveToHome", [])
@@ -742,10 +721,7 @@ class StationOperationDispatcher:
         await self.restart_conveyor_if_safe()
             
 
-    async def _execute_robot_sequence(
-        self,
-        sequence: List[Dict[str, Any]],
-    ) -> None:
+    async def _execute_robot_sequence(self, sequence: List[Dict[str, Any]]) -> None:
         await self.publish_robot_moving(True)
         try:
             for step in sequence:
@@ -768,10 +744,7 @@ class StationOperationDispatcher:
             await self.exec_node.write_value(False)
             await self.publish_robot_moving(False)
 
-    async def _execute_robot_command(
-        self,
-        command: int,
-    ) -> None:
+    async def _execute_robot_command(self, command: int) -> None:
         # Done is a status output owned by the OIP robot. Wait until the robot
         # reports idle before issuing a new rising edge on Execute.
         await self._wait_for_robot_done(
@@ -886,7 +859,6 @@ class ProductionLineController(StationOperationDispatcher):
         self.robot_ready = asyncio.Event()
   
         # State tracking flags persistent to THIS specific station instance
-        self.waiting_for_pickup = False
         self.target_running = True
         self.target_speed = 1.0
         self.box_is_present = False
@@ -894,7 +866,6 @@ class ProductionLineController(StationOperationDispatcher):
         self.pending_box_pick = False
         self.present_sample_count = 0
         self.clear_started_at = None
-        self.box_event_sequence = 0
         self.telemetry_event_sequence = 0
 
         # State caches to enforce Report-by-Exception (no duplicate spam)
@@ -946,15 +917,14 @@ class ProductionLineController(StationOperationDispatcher):
 
         with open(self.log_csv_path, "r", newline="", encoding="utf-8") as csv_file:
             reader = csv.reader(csv_file)
-            rows = list(reader)
+            current_header = next(reader, [])
 
-        if not rows:
+        if not current_header:
             with open(self.log_csv_path, "w", newline="", encoding="utf-8") as csv_file:
                 writer = csv.writer(csv_file)
                 writer.writerow(expected_header)
             return
 
-        current_header = rows[0]
         if current_header == expected_header:
             return
 
@@ -1114,7 +1084,6 @@ class ProductionLineController(StationOperationDispatcher):
         if box_detected and self.pending_t0_unix_us is not None:
             raise RuntimeError(f"[{self.station_id}] Overlapping box detection")
 
-        self.box_event_sequence += 1
         published_unix_us = await self.publish_telemetry(
             asset_id=self.conveyor_asset_id,
             semantic_id="urn:agent-aas:semantics:WorkpiecePresent:1",
@@ -1173,9 +1142,13 @@ class ProductionLineController(StationOperationDispatcher):
                     newline="",
                     encoding="utf-8",
                 ) as csv_file:
-                    existing_rows = list(csv.reader(csv_file))
+                    reader = csv.reader(csv_file)
+                    current_header = next(reader, [])
+                    if current_header == legacy_header:
+                        legacy_rows = list(reader)
+                    else:
+                        legacy_rows = None
 
-                current_header = existing_rows[0] if existing_rows else []
                 if current_header == legacy_header:
                     with open(
                         self.FAULT_LOG_CSV_PATH,
@@ -1185,9 +1158,7 @@ class ProductionLineController(StationOperationDispatcher):
                     ) as csv_file:
                         writer = csv.writer(csv_file)
                         writer.writerow(expected_header)
-                        writer.writerows(
-                            [[""] + row for row in existing_rows[1:]]
-                        )
+                        writer.writerows([[""] + row for row in legacy_rows])
                 elif current_header != expected_header:
                     raise RuntimeError(
                         "Unexpected fault CSV header in "
@@ -1367,7 +1338,6 @@ class ProductionLineController(StationOperationDispatcher):
                     self.detection_armed = False
                     self.pending_box_pick = True
                     self.box_is_present = True
-                    self.waiting_for_pickup = True
 
                     logging.info(
                         "[%s] Confirmed box at distance %.3f; pick token created.",
@@ -1390,7 +1360,6 @@ class ProductionLineController(StationOperationDispatcher):
                 if clear_confirmed:
                     if self.box_is_present:
                         self.box_is_present = False
-                        self.waiting_for_pickup = False
 
                         logging.info(
                             "[%s] Sensor stably clear for %.3f seconds.",
@@ -1410,8 +1379,6 @@ class ProductionLineController(StationOperationDispatcher):
                             self.station_id,
                         )
 
-            is_currently_busy = self.robot_lock.locked()
-            await self.publish_robot_moving(is_currently_busy)
             
 
 async def mqtt_operation_listener(
@@ -1497,14 +1464,6 @@ async def mqtt_operation_listener(
             )
 
     async def process_messages(messages):
-        pending_tasks = set()
-
-        def _on_task_done(task: asyncio.Task) -> None:
-            pending_tasks.discard(task)
-            try:
-                task.result()
-            except Exception:
-                logging.exception("Station operation task failed")
 
         async for message in messages:
             command_received_unix_us = time.time_ns() // 1000

@@ -35,6 +35,13 @@ The following environment variables are supported:
 | `STATION_IDS` | `Station_01,Station_02` | Comma-separated OPC UA station objects to create. |
 | `OPCUA_SESSION_TIMEOUT_MS` | `86400000` | Minimum and maximum OPC UA session timeout, in milliseconds. |
 | `RUN_ID` | Generated UUID | Shared experiment identifier written to the clock, fault, simulation-interval, and fallback OIP timing logs. |
+| `CLOCK_PROBE_HOST` | `127.0.0.1` | Host providing the four-timestamp clock-probe endpoint. |
+| `CLOCK_PROBE_PORT` | `8765` | Clock-probe TCP port. |
+| `CLOCK_PROBE_SAMPLES` | `100` | Number of measured exchanges in each probe phase. |
+| `CLOCK_PROBE_WARMUP_SAMPLES` | `10` | Number of unrecorded warm-up exchanges in each phase. |
+| `CLOCK_PROBE_INTERVAL_SECONDS` | `0.01` | Delay between measured exchanges. |
+| `CLOCK_PROBE_TIMEOUT_SECONDS` | `5` | Timeout for one connection or exchange. |
+| `CLOCK_PROBE_CONNECT_TIMEOUT_SECONDS` | `30` | Overall time allowed for the probe endpoint to become available. |
 
 The MQTT host and OPC UA port are currently fixed in `server.py`.
 
@@ -117,22 +124,24 @@ Every `moveBox` request must use the exact source-asset and target-entity URNs c
 | `conveyorRunning` | `{"value": true}` or `{"running": true}` | Sets the requested running state. A detected box keeps the applied state false. |
 | `conveyorSpeed` | `{"value": 1.0}` or `{"speed": 1.0}` | Sets a non-negative target speed. A detected box keeps the applied speed at `0.0`. |
 | `moveBox` | `{"SourcePosition": "<source-asset-URN>", "TargetPosition": "<target-entity-URN>"}` | Consumes one confirmed, unconsumed box detection at the destination station and executes the configured pick-and-place sequence. |
-| `moveToHome` | `{"value": true}` or `{"move": true}` | Validates a boolean-like value and sends robot command `0`. The current implementation also executes the command when that value is false. |
+| `moveToHome` | `{"value": true}` or `{"move": true}` | Requires a boolean-like true value and sends robot command `0`. False and invalid values are rejected. |
 
 For backwards compatibility, station-routed conveyor requests can also use scalar payloads such as `true` or `1.0`, or a parameter object without the outer request envelope. Scalar requests do not produce replies because they have no `requestId`.
 
-Each configured station automatically gets one built-in `moveBox` route:
+The simulation server uses this explicit, experiment-specific `moveBox` route matrix:
 
 | Executor | Destination | Source | Target | Sequence |
 | --- | --- | --- | --- | --- |
-| `Robot_N` | `Station_N` | `urn:agent-aas:asset-instance:conveyorN` | `urn:agent-aas:entity:oip-factory01:palletN` | `station_01_sequence` |
+| `Robot_01` | `Station_01` | `urn:agent-aas:asset-instance:conveyor01` | `urn:agent-aas:entity:oip-factory01:pallet01` | `station_01_sequence` |
+| `Robot_02` | `Station_01` | `urn:agent-aas:asset-instance:conveyor01` | `urn:agent-aas:entity:oip-factory01:pallet01` | `station_01_sequence` |
+| `Robot_02` | `Station_02` | `urn:agent-aas:asset-instance:conveyor02` | `urn:agent-aas:entity:oip-factory01:pallet01` | `station_02_sequence` |
 
-The route is generated from each controller's `conveyor_asset_id`, so every robot number uses the same `station_01_sequence`; no per-robot route entry is required. The destination is resolved from the source asset. Other source or target combinations fail unless a route is added to `_build_robot_sequences()`.
+The destination station is resolved from the source asset. The route table and motion sequences represent local simulation-controller knowledge; the external orchestrator selects resources using their AAS descriptions. Other robots or source-target combinations are rejected unless their local routes are added to `_build_robot_sequences()`. The configured routes should remain consistent with the reachability relationships advertised by the corresponding AAS models.
 
 Example using Mosquitto to assign `Robot_02` to a box at `Station_02`:
 
 ```powershell
-mosquitto_pub -h localhost -t "simulation/robots/Robot_02/operations/moveBox" -m '{"requestId":"request-123","stationId":"Station_02","robotId":"Robot_02","operation":"moveBox","params":{"SourcePosition":"urn:agent-aas:asset-instance:conveyor02","TargetPosition":"urn:agent-aas:entity:oip-factory01:pallet02"}}'
+mosquitto_pub -h localhost -t "simulation/robots/Robot_02/operations/moveBox" -m '{"requestId":"request-123","stationId":"Station_02","robotId":"Robot_02","operation":"moveBox","params":{"SourcePosition":"urn:agent-aas:asset-instance:conveyor02","TargetPosition":"urn:agent-aas:entity:oip-factory01:pallet01"}}'
 ```
 
 ## MQTT output
@@ -227,6 +236,26 @@ request_id,run_id,station_id,robot_id,sample_in_run,t0_unix_us,t5_unix_us
 ```
 
 The sample counter resets when `runId` changes. Each accepted `moveBox` request consumes the pending `t0` and logs one timing pair. At startup, an existing CSV must have exactly this header; otherwise the server raises an error and asks you to move or rename the old log.
+
+## Cross-environment clock probe
+
+The server measures its clock offset relative to the Python-agent environment before box detection begins and again after the configured pickup target has completed. Each phase performs 10 warm-up exchanges followed by 100 measured exchanges by default.
+
+For each four-timestamp exchange, the server calculates the agent clock offset relative to the server clock as
+
+```text
+offset = ((t2 - t1) + (t3 - t4)) / 2
+```
+
+and the round-trip delay as
+
+```text
+delay = (t4 - t1) - (t3 - t2)
+```
+
+Here, `t1` and `t4` are recorded by the simulation server and `t2` and `t3` by the Python agent. Following the minimum-delay principle of the NTP clock-filter algorithm, the summary selects the offset associated with the smallest measured round-trip delay. This is an NTP-style measurement procedure, not a complete NTP implementation.
+
+All measured exchanges are appended to `clock_probe_raw.csv`. The selected offset, minimum delay, approximate uncertainty, and descriptive statistics for the lowest-delay 10% of samples are appended to `clock_probe_summary.csv`. Both files include `run_id` and the `before` or `after` phase so that the separate analysis script can apply the clock correction to cross-environment timestamps.
 
 ## Tests
 

@@ -10,6 +10,11 @@ from unittest.mock import AsyncMock, patch
 from server import ExperimentTiming, ProductionLineController, mqtt_operation_listener
 
 
+SOURCE_01 = "urn:agent-aas:asset-instance:conveyor01"
+SOURCE_02 = "urn:agent-aas:asset-instance:conveyor02"
+TARGET_01 = "urn:agent-aas:entity:oip-factory01:pallet01"
+
+
 class FakeNode:
     def __init__(self, value=None):
         self.value = value
@@ -51,15 +56,21 @@ class FakeMqtt:
         self.published.append((topic, payload, kwargs))
 
 
-def operation_payload(request_id="request-123", station_id="Station_01", robot_id=None):
+def operation_payload(
+    request_id="request-123",
+    station_id="Station_01",
+    robot_id=None,
+    source_position=SOURCE_01,
+    target_position=TARGET_01,
+):
     payload = {
         "requestId": request_id,
         "runId": "fault-test-01",
         "stationId": station_id,
         "operation": "moveBox",
         "params": {
-            "SourcePosition": "Conveyor1",
-            "TargetPosition": "Pallet1",
+            "SourcePosition": source_position,
+            "TargetPosition": target_position,
         },
     }
     if robot_id is not None:
@@ -93,12 +104,23 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
         controller.conveyor_running = FakeNode(False)
         controller.conveyor_speed = FakeNode(0.0)
         controller.robot_ready.set()
+        test_routes = {
+            (
+                "station_01",
+                SOURCE_01,
+                TARGET_01,
+            ): [{"action": "set_gripper", "value": True}],
+        }
+        if robot_id == "Robot_02":
+            test_routes[
+                (
+                    "station_02",
+                    SOURCE_02,
+                    TARGET_01,
+                )
+            ] = [{"action": "set_gripper", "value": True}]
         controller.robot_sequences = {
-            "moveBox": {
-                ("Conveyor1", "Pallet1"): [
-                    {"action": "set_gripper", "value": True},
-                ],
-            },
+            "moveBox": test_routes,
             "moveToHome": [],
         }
         controller.pending_box_pick = True
@@ -142,23 +164,35 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(True, station_01.gripper_node.writes)
 
-    async def test_any_robot_number_uses_station_01_sequence_for_its_conveyor(self):
+    async def test_server_uses_the_explicit_simulation_route_matrix(self):
+        station_01 = self.make_controller("Station_01", "Robot_01")
+        station_02 = self.make_controller("Station_02", "Robot_02")
         station_99 = self.make_controller("Station_99", "Robot_99")
 
-        sequences = station_99._build_robot_sequences()
-        route = (
-            "urn:agent-aas:asset-instance:conveyor99",
-            "urn:agent-aas:entity:oip-factory01:pallet99",
-        )
+        robot_01_routes = station_01._build_robot_sequences()["moveBox"]
+        robot_02_routes = station_02._build_robot_sequences()["moveBox"]
+        robot_99_routes = station_99._build_robot_sequences()["moveBox"]
 
+        station_01_route = ("station_01", SOURCE_01, TARGET_01)
+        station_02_route = ("station_02", SOURCE_02, TARGET_01)
         self.assertEqual(
             [
                 step["cmd"]
-                for step in sequences["moveBox"][route]
+                for step in robot_01_routes[station_01_route]
                 if step["action"] == "execute_command"
             ],
             [1, 2, 3, 4, 3],
         )
+        self.assertEqual(
+            [
+                step["cmd"]
+                for step in robot_02_routes[station_02_route]
+                if step["action"] == "execute_command"
+            ],
+            [5, 6, 3, 4, 3],
+        )
+        self.assertIn(station_01_route, robot_02_routes)
+        self.assertEqual(robot_99_routes, {})
 
     async def test_robot_command_waits_for_start_and_completion(self):
         station_01 = self.make_controller("Station_01", "Robot_01")
@@ -174,6 +208,7 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_box_present_publish_captures_t0_in_unix_microseconds(self):
         station_01 = self.make_controller("Station_01", "Robot_01")
         station_01.last_box_state = False
+        station_01.pending_t0_unix_us = None
 
         with patch("server.time.time_ns", return_value=9_876_543_210_123):
             await station_01.publish_box_detected(True)
@@ -222,12 +257,14 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(executor, station_02)
         self.assertIn(True, station_02.gripper_node.writes)
         moving = [
-            (topic, json.loads(payload)["isMoving"])
-            for topic, payload, _ in mqtt.published
-            if topic.endswith("/isMoving")
+            (payload["assetId"], payload["value"])
+            for topic, encoded_payload, _ in mqtt.published
+            if topic == "oip/telemetry"
+            for payload in [json.loads(encoded_payload)]
+            if payload["semanticId"] == "urn:agent-aas:semantics:IsMoving:1"
         ]
-        self.assertIn(("simulation/Station_02/isMoving", True), moving)
-        self.assertNotIn(("simulation/Station_01/isMoving", True), moving)
+        self.assertIn((station_02.robot_asset_id, True), moving)
+        self.assertNotIn((station_01.robot_asset_id, True), moving)
 
     async def test_substitution_uses_robot02_opcua_nodes(self):
         station_01 = self.make_controller("Station_01", "Robot_01")
@@ -308,7 +345,11 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
             ),
             station_02.dispatch_operation(
                 "moveBox",
-                operation_payload("request-2", station_id="Station_02"),
+                operation_payload(
+                    "request-2",
+                    station_id="Station_02",
+                    source_position=SOURCE_02,
+                ),
                 station_02,
                 1_234_567,
             ),
@@ -329,23 +370,26 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(station_01.operation_queue.empty())
-        failure = json.loads(mqtt.published[-1][1])
-        self.assertEqual(failure["status"], "failed")
-        self.assertIn("Unknown robot", failure["error"])
+        self.assertTrue(station_02.operation_queue.empty())
+        self.assertEqual(mqtt.published, [])
 
-    async def test_unknown_destination_station_is_rejected(self):
+    async def test_conflicting_station_id_is_rejected_after_source_resolution(self):
         station_01 = self.make_controller("Station_01", "Robot_01")
         station_02 = self.make_controller("Station_02", "Robot_02")
 
-        await self.route_one(
+        mqtt = await self.route_one(
             "simulation/robots/Robot_02/operations/moveBox",
             operation_payload(station_id="Station_99", robot_id="Robot_02"),
             station_01,
             station_02,
         )
+        await self.dispatch_queued(station_01)
 
         self.assertTrue(station_01.operation_queue.empty())
         self.assertTrue(station_02.operation_queue.empty())
+        failure = json.loads(mqtt.published[-1][1])
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("Station_99", failure["error"])
 
     async def test_topic_payload_robot_mismatch_is_rejected(self):
         station_01 = self.make_controller("Station_01", "Robot_01")
@@ -359,10 +403,10 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(station_01.operation_queue.empty())
-        failure = json.loads(mqtt.published[-1][1])
-        self.assertIn("does not match", failure["error"])
+        self.assertTrue(station_02.operation_queue.empty())
+        self.assertEqual(mqtt.published, [])
 
-    async def test_robot_route_requires_destination_station(self):
+    async def test_robot_route_does_not_require_station_id(self):
         station_01 = self.make_controller("Station_01", "Robot_01")
         station_02 = self.make_controller("Station_02", "Robot_02")
         payload = operation_payload(robot_id="Robot_02")
@@ -374,9 +418,12 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
             station_01,
             station_02,
         )
+        executor = await self.dispatch_queued(station_01)
 
+        self.assertIs(executor, station_02)
         self.assertTrue(station_01.operation_queue.empty())
         self.assertTrue(station_02.operation_queue.empty())
+        self.assertIn(True, station_02.gripper_node.writes)
 
     async def test_selected_robot_readiness_is_checked(self):
         mqtt = FakeMqtt()
@@ -439,8 +486,7 @@ class SharedRobotRoutingTests(unittest.IsolatedAsyncioTestCase):
             station_02,
         )
         self.assertTrue(station_02.operation_queue.empty())
-        failure = json.loads(rejected_mqtt.published[-1][1])
-        self.assertIn("only accept robot operations", failure["error"])
+        self.assertEqual(rejected_mqtt.published, [])
 
 
 if __name__ == "__main__":
